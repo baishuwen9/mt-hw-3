@@ -1,0 +1,160 @@
+#!/usr/bin/env python
+import optparse
+import sys
+import models
+from collections import namedtuple
+
+optparser = optparse.OptionParser()
+optparser.add_option("-i", "--input", dest="input", default="data/input")
+optparser.add_option("-t", "--translation-model", dest="tm", default="data/tm")
+optparser.add_option("-l", "--language-model", dest="lm", default="data/lm")
+optparser.add_option("-n", "--num_sentences", dest="num_sents", default=sys.maxsize, type="int")
+optparser.add_option("-k", "--translations-per-phrase", dest="k", default=1, type="int")
+optparser.add_option("-s", "--stack-size", dest="s", default=1, type="int")
+optparser.add_option("-v", "--verbose", dest="verbose", action="store_true", default=False)
+optparser.add_option("--reorder-limit", dest="reorder_limit", default=10, type="int")
+optparser.add_option("--beam", dest="beam", default=500, type="int")
+opts = optparser.parse_args()[0]
+
+tm = models.TM(opts.tm, opts.k)
+lm = models.LM(opts.lm)
+french = [tuple(line.strip().split()) for line in open(opts.input).readlines()[:opts.num_sents]]
+
+# tm should translate unknown words as-is with probability 1
+for word in set(sum(french, ())):
+    if (word,) not in tm:
+        tm[(word,)] = [models.phrase(word, 0.0)]
+
+sys.stderr.write("Decoding %s...\n" % (opts.input,))
+hypothesis = namedtuple("hypothesis", "logprob, lm_state, predecessor, src_phrase, phrase, coverage, last_end")
+
+
+def count_bits(x):
+    return bin(x).count("1")
+
+def extract_phrases(h):
+    if h.predecessor is None:
+        return []
+    return extract_phrases(h.predecessor) + [(h.src_phrase, h.phrase)]
+
+def score_translation(words, phrases, lm):
+    lm_state = lm.begin()
+    lm_log = 0.0
+    for w in words:
+        (lm_state, wl) = lm.score(lm_state, w)
+        lm_log += wl
+    lm_log += lm.end(lm_state)
+    tm_log = sum(p.logprob for p in phrases)
+    return lm_log + tm_log
+
+def improve_translation(phrases, f, tm, lm, beam_size=5, max_iters=5):
+    words = []
+    for (_, p) in phrases:
+        words.extend(p.english.split())
+
+    best_score = score_translation(words, [p for (_, p) in phrases], lm)
+    best_words = words[:]
+    best_phrases = phrases[:]
+
+    for it in range(max_iters):
+        candidates = []
+
+        for i, (src_span, p) in enumerate(best_phrases):
+            if src_span in tm:
+                for alt in tm[src_span][:beam_size]:
+                    if alt.english != p.english:
+                        new_phrases = best_phrases[:]
+                        new_phrases[i] = (src_span, alt)
+                        new_words = []
+                        for (_, q) in new_phrases:
+                            new_words.extend(q.english.split())
+                        score = score_translation(new_words, [q for (_, q) in new_phrases], lm)
+                        candidates.append((score, new_words, new_phrases))
+
+        for i in range(len(best_phrases) - 1):
+            new_phrases = best_phrases[:]
+            new_phrases[i], new_phrases[i+1] = new_phrases[i+1], new_phrases[i]
+            new_words = []
+            for (_, q) in new_phrases:
+                new_words.extend(q.english.split())
+            score = score_translation(new_words, [q for (_, q) in new_phrases], lm)
+            candidates.append((score, new_words, new_phrases))
+
+        if not candidates:
+            break
+
+        candidates.sort(key=lambda x: -x[0])
+        top_score, top_words, top_phrases = candidates[0]
+
+        if top_score > best_score:
+            best_score, best_words, best_phrases = top_score, top_words, top_phrases
+        else:
+            break
+    if len(best_phrases) == 0:
+        return " ".join(f) 
+
+    covered = set()
+    for (src_span, _) in best_phrases:
+        covered.update(src_span)
+    if len(covered) != len(f):  
+        return " ".join(p.english for (_, p) in phrases) 
+
+    return " ".join(best_words)
+
+for f in french:
+    n = len(f)
+    initial_mask = 0
+    initial_hypothesis = hypothesis(0.0, lm.begin(), None, None, None, initial_mask, 0)
+    stacks = [dict() for _ in range(n + 1)]
+    stacks[0][(lm.begin(), initial_mask)] = initial_hypothesis
+
+    for covered_count in range(n):
+        beam_hyps = sorted(stacks[covered_count].values(), key=lambda h: -h.logprob)[:opts.beam]
+        for h in beam_hyps:
+            mask = h.coverage
+            last_end = h.last_end
+            for i in range(n):
+                if ((mask >> i) & 1) == 1:
+                    continue
+                if abs(last_end - i) > opts.reorder_limit:
+                    continue
+                for j in range(i + 1, n + 1):
+                    span_len = j - i
+                    span_mask = ((1 << span_len) - 1) << i
+                    if (mask & span_mask) != 0:
+                        continue
+                    src_phrase = tuple(f[i:j])
+                    if src_phrase not in tm:
+                        continue
+                    for phrase in tm[src_phrase]:
+                        logprob = h.logprob + phrase.logprob
+                        lm_state = h.lm_state
+                        for word in phrase.english.split():
+                            (lm_state, word_logprob) = lm.score(lm_state, word)
+                            logprob += word_logprob
+                        new_mask = mask | span_mask
+                        new_covered = count_bits(new_mask)
+                        if new_covered == n:
+                            logprob += lm.end(lm_state)
+                        new_hyp = hypothesis(logprob, lm_state, h, src_phrase, phrase, new_mask, j)
+                        key = (lm_state, new_mask)
+                        if key not in stacks[new_covered] or stacks[new_covered][key].logprob < logprob:
+                            stacks[new_covered][key] = new_hyp
+
+    if not stacks[n]:
+        print(" ".join(w for w in f))
+        continue
+
+
+    winner = max(stacks[n].values(), key=lambda h: h.logprob)
+    phrases = extract_phrases(winner)  # [(src_phrase, phrase), ...]
+    raw_translation = " ".join(p.english for (_, p) in phrases)
+    improved = improve_translation(phrases, f, tm, lm)
+    print(improved)
+
+    if opts.verbose:
+        def extract_tm_logprob(h):
+            return 0.0 if h.predecessor is None else h.phrase.logprob + extract_tm_logprob(h.predecessor)
+        tm_logprob = extract_tm_logprob(winner)
+        sys.stderr.write("LM = %f, TM = %f, Total = %f\n" %
+                         (winner.logprob - tm_logprob, tm_logprob, winner.logprob))
